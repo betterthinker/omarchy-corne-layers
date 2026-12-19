@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.betterthinker.corne-layers",
+  "name": "Corne Layers",
+  "version": "1.0.0",
+  "author": "betterthinker",
+  "license": "MIT",
+  "description": "Shows every layer of a Corne v4 keyboard running Vial, read live from the board, on a hotkey",
+  "kinds": [
+    "overlay"
+  ],
+  "entryPoints": {
+    "overlay": "Overlay.qml"
+  }
+}
