@@ -19,6 +19,11 @@ Item {
   property var keymap: null
   property int layerIndex: 0
   property bool loading: false
+  // Only say "reading" when a read is slow, so a quick open never flashes it.
+  property bool slowRead: false
+
+  readonly property string cachePath: (Quickshell.env("XDG_CACHE_HOME") || (Quickshell.env("HOME") + "/.cache"))
+    + "/io.github.betterthinker.corne-layers/keymap.json"
 
   readonly property var layers: keymap && Array.isArray(keymap.layers) ? keymap.layers : []
   readonly property var currentLayer: layers.length > 0 ? layers[Math.min(layerIndex, layers.length - 1)] : null
@@ -32,6 +37,10 @@ Item {
     root.opened = true
     root.layerIndex = 0
     root.loading = true
+    root.slowRead = false
+    slowTimer.restart()
+    // Draw the last keymap read straight away; the live read replaces it.
+    if (!root.keymap) root.keymap = root.parseKeymap(cachedKeymap.text())
     readProc.running = true
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
@@ -55,6 +64,15 @@ Item {
     return strings.t("layer.other").arg(layer.index)
   }
 
+  function parseKeymap(text) {
+    try {
+      const data = JSON.parse(String(text || "").slice(0, 262144))
+      return data && Array.isArray(data.layers) && data.layers.length > 0 ? data : null
+    } catch (e) {
+      return null
+    }
+  }
+
   function step(delta) {
     if (root.layers.length === 0) return
     root.layerIndex = (root.layerIndex + delta + root.layers.length) % root.layers.length
@@ -68,13 +86,24 @@ Item {
     stdout: StdioCollector { id: readOut }
     onExited: function() {
       root.loading = false
-      try {
-        const data = JSON.parse(String(readOut.text).slice(0, 262144))
-        root.keymap = data && Array.isArray(data.layers) && data.layers.length > 0 ? data : null
-      } catch (e) {
-        root.keymap = null
-      }
+      slowTimer.stop()
+      const data = root.parseKeymap(readOut.text)
+      if (data) root.keymap = data
+      else if (!root.keymap) root.keymap = null
     }
+  }
+
+  FileView {
+    id: cachedKeymap
+    path: root.cachePath
+    blockLoading: true
+    printErrors: false
+  }
+
+  Timer {
+    id: slowTimer
+    interval: 400
+    onTriggered: root.slowRead = true
   }
 
   OverlayWindow {
@@ -209,6 +238,7 @@ Item {
           visible: root.currentLayer === null
           textFormat: Text.PlainText
           text: root.loading ? strings.t("loading") : strings.t("error")
+          opacity: root.loading && !root.slowRead ? 0 : 1
           color: Commons.Color.menu.text
           font.family: Style.font.family
           font.pixelSize: Style.font.body
