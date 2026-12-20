@@ -66,7 +66,9 @@ Item {
 
   function parseKeymap(text) {
     try {
-      const data = JSON.parse(String(text || "").slice(0, 262144))
+      const raw = String(text || "")
+      if (raw.length > 204800) return null  // the helper never writes more than 200 KB
+      const data = JSON.parse(raw)
       return data && Array.isArray(data.layers) && data.layers.length > 0 ? data : null
     } catch (e) {
       return null

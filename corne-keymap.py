@@ -5,11 +5,18 @@ Reads the layout and every layer's keycodes from the keyboard over Vial's raw
 HID interface (read-only queries; works while the board is locked). When the
 keyboard is unplugged, prints the copy saved by the last successful read.
 """
-import glob, json, lzma, math, os, select, struct, sys
+import glob, json, lzma, math, os, select, struct, sys, tempfile
 
 VENDOR = "00004653"  # foostan
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
                      "io.github.betterthinker.corne-layers", "keymap.json")
+# Limits on what a keyboard may send, so a faulty or hostile device cannot
+# make this helper or the shell use unbounded memory.
+MAX_DEFINITION = 64 * 1024      # compressed layout definition
+MAX_LAYOUT_JSON = 512 * 1024    # layout definition once unpacked
+MAX_LAYOUT_ITEMS = 1024         # KLE rows and entries walked
+MAX_KEYS = 64                   # physical keys drawn (a Corne has 42 to 46)
+MAX_OUTPUT = 200 * 1024         # JSON printed, cached, or read back from the cache
 
 BASIC = {
     0x28: "Enter", 0x29: "Esc", 0x2A: "Bksp", 0x2B: "Tab", 0x2C: "Space", 0x2D: "-", 0x2E: "=",
@@ -96,13 +103,17 @@ def read_keyboard(path):
             return os.read(fd, 64)
 
         size = struct.unpack("<I", ask(0xFE, 0x01)[:4])[0]
-        if not 0 < size <= 65536:
+        if not 0 < size <= MAX_DEFINITION:
             raise OSError("bad definition size")
         blob, block = b"", 0
         while len(blob) < size:
             blob += ask(0xFE, 0x02, *struct.pack("<I", block))
             block += 1
-        definition = json.loads(lzma.decompress(blob[:size]))
+        unpacker = lzma.LZMADecompressor()
+        text = unpacker.decompress(blob[:size], max_length=MAX_LAYOUT_JSON)
+        if not unpacker.eof:
+            raise OSError("layout definition too large or truncated")
+        definition = json.loads(text)
         rows, cols = int(definition["matrix"]["rows"]), int(definition["matrix"]["cols"])
         layers = ask(0x11)[1]
         if not (0 < rows <= 32 and 0 < cols <= 32 and 0 < layers <= 32):
@@ -122,6 +133,11 @@ def read_keyboard(path):
 def physical_keys(definition, options):
     """Key positions from the KLE layout, keeping the chosen layout options."""
     labels = definition["layouts"].get("labels", [])
+    rows = definition["layouts"]["keymap"]
+    if not isinstance(labels, list) or not isinstance(rows, list):
+        raise ValueError("bad layout")
+    if len(labels) > 32 or sum(len(row) for row in rows if isinstance(row, list)) > MAX_LAYOUT_ITEMS:
+        raise ValueError("layout too large")
     chosen, shift = {}, 0
     for index in range(len(labels) - 1, -1, -1):  # last option sits in the low bits
         choices = len(labels[index]) - 1 if isinstance(labels[index], list) else 2
@@ -130,7 +146,7 @@ def physical_keys(definition, options):
         shift += bits
     keys, y = [], 0.0
     r, rx, ry = 0.0, 0.0, 0.0
-    for row in definition["layouts"]["keymap"]:
+    for row in rows:
         if not isinstance(row, list):
             continue
         x, w, h = rx, 1.0, 1.0
@@ -157,6 +173,8 @@ def physical_keys(definition, options):
                 # Center of the key after turning it around the cluster's origin.
                 angle = math.radians(r)
                 dx, dy = x + w / 2 - rx, y + h / 2 - ry
+                if len(keys) >= MAX_KEYS:
+                    raise ValueError("too many keys")
                 keys.append({"row": kr, "col": kc, "w": w, "h": h, "r": r,
                              "cx": rx + dx * math.cos(angle) - dy * math.sin(angle),
                              "cy": ry + dx * math.sin(angle) + dy * math.cos(angle)})
@@ -199,22 +217,56 @@ def build():
     }
 
 
+def save_cache(text):
+    """Write the cache through a new private temp file, then rename it into place.
+
+    mkstemp creates the file exclusively, so a symlink planted in the cache
+    folder is never followed.
+    """
+    folder = os.path.dirname(CACHE)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=folder, prefix=".keymap-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(temp, CACHE)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def load_cache():
+    with open(CACHE, "rb") as f:
+        raw = f.read(MAX_OUTPUT + 1)
+    if len(raw) > MAX_OUTPUT:
+        raise ValueError("cache too large")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("bad cache")
+    return data
+
+
 def main():
     try:
-        data = build()
-        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-        with open(CACHE + ".tmp", "w") as f:
-            json.dump(data, f)
-        os.replace(CACHE + ".tmp", CACHE)
+        text = json.dumps(build())
+        if len(text) > MAX_OUTPUT:
+            raise ValueError("keymap too large")
+        try:
+            save_cache(text)
+        except OSError:
+            pass  # still show the live keymap when the cache cannot be written
     except Exception as error:  # unplugged, busy, or an unexpected answer
         try:
-            with open(CACHE) as f:
-                data = json.load(f)
+            data = load_cache()
             data["live"] = False
+            text = json.dumps(data)
         except (OSError, ValueError):
             print(json.dumps({"error": str(error)[:120], "layers": []}))
             return 1
-    print(json.dumps(data))
+    print(text)
     return 0
 
 
